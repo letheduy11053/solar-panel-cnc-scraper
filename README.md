@@ -639,6 +639,14 @@ class SolarStationApp:
         self.z_cut_var = tk.DoubleVar(value=-0.2)          # độ sâu cạo
         self.spindle_rpm_var = tk.IntVar(value=12000)      # tốc độ spindle
 
+        # Quay video phục vụ dựng clip báo cáo / capstone
+        self.recording = False
+        self.video_writer = None
+        self.video_path = None
+        self.video_fps_var = tk.DoubleVar(value=25.0)
+        self.record_overlay_var = tk.BooleanVar(value=True)
+        self.record_frame_count = 0
+
         self._build_ui()
 
     # ---------------- UI ----------------
@@ -768,6 +776,30 @@ class SolarStationApp:
         self.detect_on = tk.BooleanVar(value=True)
         ttk.Checkbutton(cam_ctrl_b, text="Bật Detect Pin",
                         variable=self.detect_on).pack(anchor="w", pady=(8, 0))
+
+        rec_card, rec_b = make_card(right, "QUAY VIDEO THỰC NGHIỆM", C_PURPLE)
+        rec_card.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(rec_b, text="Ghi lại camera live để dựng video báo cáo/capstone.",
+                 bg=C_CARD, fg=C_MUTED, font=("Segoe UI", 8), wraplength=340,
+                 justify="left").pack(anchor="w", pady=(0, 4))
+        rec_row = tk.Frame(rec_b, bg=C_CARD)
+        rec_row.pack(fill=tk.X, pady=(2, 4))
+        ttk.Button(rec_row, text="●  REC", style="Accent.TButton",
+                   command=self.start_recording).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(rec_row, text="■  STOP REC", style="Danger.TButton",
+                   command=self.stop_recording).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+
+        rec_opt = tk.Frame(rec_b, bg=C_CARD)
+        rec_opt.pack(fill=tk.X, pady=(2, 2))
+        tk.Label(rec_opt, text="FPS:", bg=C_CARD, fg=C_SUB,
+                 font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        ttk.Entry(rec_opt, width=6, textvariable=self.video_fps_var).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Checkbutton(rec_opt, text="Ghi kèm contour/text",
+                        variable=self.record_overlay_var).pack(side=tk.LEFT)
+
+        self.lbl_record = tk.Label(rec_b, text="Video: chưa quay", bg=C_CARD, fg=C_MUTED,
+                                   font=("Consolas", 9))
+        self.lbl_record.pack(anchor="w", pady=(3, 0))
 
         g_ctrl, g_ctrl_b = make_card(right, "XUẤT G-CODE", C_WARN)
         g_ctrl.pack(fill=tk.X, pady=(8, 0))
@@ -1005,6 +1037,85 @@ class SolarStationApp:
         idx = self.nb.index(self.nb.select())
         self.active_tab = "operate" if idx == 0 else "sensor"
 
+    # ---------------- Video recording ----------------
+    def start_recording(self):
+        if self.recording:
+            return
+        if self.current_frame is None:
+            messagebox.showwarning("Cảnh báo", "Hãy Start Camera trước khi quay video!")
+            return
+        try:
+            fps = float(self.video_fps_var.get())
+            if fps <= 0:
+                raise ValueError
+        except Exception:
+            messagebox.showerror("Lỗi", "FPS phải là số dương, ví dụ 25 hoặc 30.")
+            return
+
+        h, w = self.current_frame.shape[:2]
+        # Một số codec yêu cầu kích thước chẵn. Nếu lẻ thì resize xuống số chẵn gần nhất.
+        w_even = w - (w % 2)
+        h_even = h - (h % 2)
+        if w_even <= 0 or h_even <= 0:
+            messagebox.showerror("Lỗi", "Kích thước frame camera không hợp lệ.")
+            return
+
+        out_dir = os.path.join(os.getcwd(), "recordings")
+        os.makedirs(out_dir, exist_ok=True)
+        self.video_path = os.path.join(out_dir, f"solar_run_{datetime.now():%Y%m%d_%H%M%S}.mp4")
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(self.video_path, fourcc, fps, (w_even, h_even))
+        if not writer.isOpened():
+            # Fallback sang AVI nếu máy không hỗ trợ mp4v.
+            self.video_path = os.path.join(out_dir, f"solar_run_{datetime.now():%Y%m%d_%H%M%S}.avi")
+            fourcc = cv2.VideoWriter_fourcc(*"XVID")
+            writer = cv2.VideoWriter(self.video_path, fourcc, fps, (w_even, h_even))
+
+        if not writer.isOpened():
+            messagebox.showerror("Lỗi", "Không tạo được file video. Hãy kiểm tra quyền ghi thư mục chương trình.")
+            return
+
+        self.video_writer = writer
+        self.recording = True
+        self.record_frame_size = (w_even, h_even)
+        self.record_frame_count = 0
+        self.lbl_record.config(text=f"● Đang quay: {os.path.basename(self.video_path)}", fg=C_DANGER)
+
+    def stop_recording(self):
+        if self.video_writer is not None:
+            try:
+                self.video_writer.release()
+            except Exception:
+                pass
+        was_recording = self.recording
+        self.video_writer = None
+        self.recording = False
+        if hasattr(self, "lbl_record"):
+            if was_recording and self.video_path:
+                self.lbl_record.config(
+                    text=f"✓ Đã lưu: {os.path.basename(self.video_path)} ({self.record_frame_count} frame)",
+                    fg=C_ACCENT)
+            else:
+                self.lbl_record.config(text="Video: chưa quay", fg=C_MUTED)
+
+    def _record_frame(self, frame_bgr):
+        if not self.recording or self.video_writer is None or frame_bgr is None:
+            return
+        try:
+            w_even, h_even = self.record_frame_size
+            frame = frame_bgr
+            if frame.shape[1] != w_even or frame.shape[0] != h_even:
+                frame = cv2.resize(frame, (w_even, h_even))
+            self.video_writer.write(frame)
+            self.record_frame_count += 1
+            if self.record_frame_count % 25 == 0 and hasattr(self, "lbl_record"):
+                sec = self.record_frame_count / max(float(self.video_fps_var.get()), 1.0)
+                self.lbl_record.config(text=f"● Đang quay: {sec:.1f}s · {self.record_frame_count} frame", fg=C_DANGER)
+        except Exception as e:
+            self.stop_recording()
+            messagebox.showerror("Lỗi quay video", f"Đã dừng quay do lỗi ghi frame:\n{e}")
+
     # ---------------- Camera ----------------
     def start_camera(self):
         if self.running:
@@ -1020,6 +1131,7 @@ class SolarStationApp:
         self.update_loop()
 
     def stop_camera(self):
+        self.stop_recording()
         self.running = False
         if self.cam:
             self.cam.release()
@@ -1056,6 +1168,10 @@ class SolarStationApp:
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 255), 2)
                 if len(self.homography_points) >= 2:
                     cv2.polylines(display, [np.array(self.homography_points)], False, (0, 255, 255), 2)
+
+            if self.recording:
+                rec_frame = display if self.record_overlay_var.get() else frame
+                self._record_frame(rec_frame)
 
             if self.active_tab == "operate":
                 self._render(self.canvas, display)
@@ -1487,6 +1603,7 @@ class SolarStationApp:
 
     # ---------------- Reset ----------------
     def reset_all(self):
+        self.stop_recording()
         self.auto_running = False
         if hasattr(self, "btn_auto"):
             self.btn_auto.config(text="▶▶  BẮT ĐẦU TỰ ĐỘNG")
@@ -1514,6 +1631,11 @@ class SolarStationApp:
         self.gcode_text.delete("1.0", tk.END)
         self.view3d.set_paths([], -0.2, 5.0)
 
+    def on_close(self):
+        self.stop_recording()
+        self.stop_camera()
+        self.root.destroy()
+
 
 # ============================================================
 def _enable_dpi_awareness():
@@ -1530,6 +1652,7 @@ if __name__ == "__main__":
     _enable_dpi_awareness()
     root = tk.Tk()
     app = SolarStationApp(root)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
     try:
         root.state("zoomed")
     except Exception:
